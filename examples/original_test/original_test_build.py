@@ -1,0 +1,82 @@
+# 仅为 original_test 生成带 I2C 等待超时的 Wire 副本，不修改原库，不插入日志。
+Import("env")
+from pathlib import Path
+import re
+
+project = Path(env.subst("$PROJECT_DIR"))
+output = Path(env.subst("$BUILD_DIR")) / "wire_timeout"
+output.mkdir(parents=True, exist_ok=True)
+framework = Path(env.PioPlatform().get_package_dir("framework-arduinoadafruitnrf52"))
+original = framework / "libraries" / "Wire" / "Wire_nRF52.cpp"
+source = original.read_text(encoding="utf-8")
+
+helper = r"""
+namespace {
+constexpr uint32_t kWireEventTimeoutMs = 250;
+
+// 超时后停用当前 TWIM，结束 DMA 对缓冲区的访问；不自动重试或刷屏。
+// 后续事务在外设停用时直接失败，调用 Wire.begin() 可重新开启。
+static void WireAbortTimedOutTransfer(NRF_TWIM_Type *bus)
+{
+  bus->ENABLE = (TWIM_ENABLE_ENABLE_Disabled << TWIM_ENABLE_ENABLE_Pos);
+  __DSB();
+  bus->EVENTS_TXSTARTED = 0;
+  bus->EVENTS_RXSTARTED = 0;
+  bus->EVENTS_LASTTX = 0;
+  bus->EVENTS_LASTRX = 0;
+  bus->EVENTS_STOPPED = 0;
+  bus->EVENTS_SUSPENDED = 0;
+  bus->EVENTS_ERROR = 0;
+  bus->ERRORSRC = bus->ERRORSRC;
+}
+
+// 使用已有系统时基，不创建任务、不启用调试计数器，避免影响休眠配置。
+static bool WireWaitEvent(NRF_TWIM_Type *bus, volatile uint32_t *event, bool allow_error)
+{
+  const uint32_t started = millis();
+  while (!*event && !(allow_error && bus->EVENTS_ERROR)) {
+    if ((uint32_t)(millis() - started) >= kWireEventTimeoutMs) {
+      WireAbortTimedOutTransfer(bus);
+      return false;
+    }
+  }
+  return true;
+}
+} // namespace
+
+"""
+anchor = "static volatile uint32_t* pincfg_reg(uint32_t pin)"
+assert source.count(anchor) == 1, "Wire source layout changed"
+source = source.replace(anchor, helper + anchor, 1)
+rx_start = source.index("uint8_t TwoWire::requestFrom(uint8_t address, size_t quantity, bool stopBit)")
+tx_start = source.index("uint8_t TwoWire::endTransmission(bool stopBit)")
+rx_end = source.index("uint8_t TwoWire::requestFrom(uint8_t address, size_t quantity)", rx_start)
+tx_end = source.index("uint8_t TwoWire::endTransmission()", tx_start)
+rx, tx = source[rx_start:rx_end], source[tx_start:tx_end]
+pattern = r"while\(!_p_twim->EVENTS_(\w+)( && !_p_twim->EVENTS_ERROR)?\);"
+def bounded(piece, return_value):
+    def replace(match):
+        allow_error = "true" if match[2] else "false"
+        return ("if (!WireWaitEvent(_p_twim, &_p_twim->EVENTS_" + match[1] +
+                ", " + allow_error + ")) return " + str(return_value) + ";")
+    result, count = re.subn(pattern, replace, piece)
+    assert count == 4, "Expected four hardware event waits per direction"
+    return result
+new_rx = bounded(rx, 0)
+new_tx = bounded(tx, 5)
+assert new_rx.count("  rxBuffer.clear();") == 1
+new_rx = new_rx.replace("  rxBuffer.clear();", "  rxBuffer.clear();\n  if (_p_twim->ENABLE != (TWIM_ENABLE_ENABLE_Enabled << TWIM_ENABLE_ENABLE_Pos)) return 0;", 1)
+assert new_tx.count("  transmissionBegun = false ;") == 1
+new_tx = new_tx.replace("  transmissionBegun = false ;", "  transmissionBegun = false ;\n  if (_p_twim->ENABLE != (TWIM_ENABLE_ENABLE_Enabled << TWIM_ENABLE_ENABLE_Pos)) return 5;", 1)
+source = source.replace(rx, new_rx, 1).replace(tx, new_tx, 1)
+assert not re.search(r"while\s*\(\s*!_p_twim->EVENTS_", source), "Unbounded Wire hardware wait remains"
+wire_copy = output / "Wire_nRF52_timeout.cpp"
+wire_copy.write_text(source, encoding="utf-8")
+
+# 只替换 Wire 编译单元；应用和 SensorLib 使用原始源码。
+def wire_middleware(env, node):
+    if Path(node.srcnode().get_abspath()).name == "Wire_nRF52.cpp":
+        return env.File(str(wire_copy))
+    return node
+
+env.AddBuildMiddleware(wire_middleware)

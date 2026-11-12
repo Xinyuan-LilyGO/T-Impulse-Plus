@@ -2,7 +2,7 @@
  * @Description: T-Impulse Plus 工厂测试
  * @Author: LILYGO_L
  * @Date: 2024-12-06 14:37:43
- * @LastEditTime: 2026-10-30 11:26:00
+ * @LastEditTime: 2026-11-12 10:39:07
  * @License: GPL 3.0
  */
 
@@ -29,7 +29,7 @@
 #undef make_unique
 
 #define SOFTWARE_NAME "original_test"
-#define SOFTWARE_LASTEDITTIME "202611051004"
+#define SOFTWARE_LASTEDITTIME "202611121039"
 #define BOARD_VERSION "v1.0"
 
 #define MAX_UART_RX_BUFFER_SIZE 1024
@@ -266,9 +266,35 @@ ImuKind Imu_Kind = ImuKind::kNone;
 
 void log_printf(const char *fmt, ...);
 
+// 只发送 I2C 地址并检查应答，不写入寄存器，也不使用驱动初始化来判断模块型号。
+static bool ProbeImuI2cAddress(uint8_t address)
+{
+    Wire.beginTransmission(address);
+    const uint8_t status = Wire.endTransmission();
+
+    return status == 0;
+}
+
+// 仅搜索本板两种 IMU 模块使用的地址，避免对其他 I2C 器件进行无关探测。
+// 优先检测 QMI8658 + QMC6309；两个地址均应答才选择新模块。
+// 地址应答只用于选择驱动，后续仍需由对应驱动完成芯片校验和配置。
+static ImuKind DetectImuByI2cAddress()
+{
+    const bool qmi_found = ProbeImuI2cAddress(QMI8658_ADDRESS);
+    const bool qmc_found = ProbeImuI2cAddress(QMC6309_ADDRESS);
+    if (qmi_found && qmc_found)
+    {
+        return ImuKind::kQmi8658Qmc6309;
+    }
+    if (ProbeImuI2cAddress(ICM20948_ADDRESS))
+    {
+        return ImuKind::kIcm20948;
+    }
+    return ImuKind::kNone;
+}
+
 bool InitQmi8658Qmc6309()
 {
-    log_printf("QMI8658 address: 0x%02X\n", QMI8658_ADDRESS);
     if (!qmi8658.begin(Wire, QMI8658_ADDRESS, QMI8658_SDA, QMI8658_SCL))
     {
         log_printf("QMI8658 init fail\n");
@@ -283,8 +309,8 @@ bool InitQmi8658Qmc6309()
                                      SensorQMI8658::ACC_ODR_125Hz,
                                      SensorQMI8658::LPF_MODE_3) ||
         !qmi8658.configGyroscope(SensorQMI8658::GYR_RANGE_256DPS,
-                                  SensorQMI8658::GYR_ODR_112_1Hz,
-                                  SensorQMI8658::LPF_MODE_3) ||
+                                SensorQMI8658::GYR_ODR_112_1Hz,
+                                SensorQMI8658::LPF_MODE_3) ||
         !qmi8658.disableSyncSampleMode() ||
         !qmc6309.setOperationMode(OperationMode::CONTINUOUS_MEASUREMENT) ||
         !qmc6309.setFullScaleRange(MagFullScaleRange::FS_32G) ||
@@ -295,11 +321,45 @@ bool InitQmi8658Qmc6309()
         log_printf("QMI8658/QMC6309 configuration fail\n");
         return false;
     }
-    qmi8658.enableAccelerometer();
-    qmi8658.enableGyroscope();
+    if (!qmi8658.enableAccelerometer() || !qmi8658.enableGyroscope())
+    {
+        log_printf("QMI8658 enable fail\n");
+        return false;
+    }
     Imu_Kind = ImuKind::kQmi8658Qmc6309;
     log_printf("QMI8658 + QMC6309 init successful\n");
     return true;
+}
+
+// 启动与进入 IMU 页面共用同一识别流程，重新检测前清除上一次的模块状态。
+static bool InitImuByI2cAddress()
+{
+    Imu_Kind = ImuKind::kNone;
+    const ImuKind detected = DetectImuByI2cAddress();
+    if (detected == ImuKind::kQmi8658Qmc6309)
+    {
+        return InitQmi8658Qmc6309();
+    }
+    if (detected == ImuKind::kIcm20948)
+    {
+        // 只在地址应答后初始化 ICM20948，不再将初始化失败作为新模块的判断条件。
+        if (!myIMU.init())
+        {
+            log_printf("ICM20948 init fail\n");
+            return false;
+        }
+        myIMU.sleep(false);
+        if (!myIMU.initMagnetometer())
+        {
+            log_printf("ICM20948 M init fail\n");
+            myIMU.sleep(true);
+            return false;
+        }
+        Imu_Kind = ImuKind::kIcm20948;
+        log_printf("ICM20948 init successful\n");
+        return true;
+    }
+    return false;
 }
 
 void SleepQmi8658Qmc6309()
@@ -700,31 +760,9 @@ void Window_Init(System_Window Window)
         Wire.setPins(ICM20948_SDA, ICM20948_SCL);
         Wire.begin();
 
-        if (myIMU.init() == false)
+        System_Op.init_flag.imu = InitImuByI2cAddress();
+        if (System_Op.init_flag.imu && Imu_Kind == ImuKind::kIcm20948)
         {
-            if (!InitQmi8658Qmc6309())
-            {
-                log_printf("No supported IMU found\n");
-                System_Op.init_flag.imu = false;
-            }
-            else
-            {
-                System_Op.init_flag.imu = true;
-            }
-        }
-        else
-        {
-            myIMU.sleep(false);
-            if (myIMU.initMagnetometer() == false)
-            {
-                log_printf("ICM20948 M init fail\n");
-                System_Op.init_flag.imu = false;
-            }
-
-            Imu_Kind = ImuKind::kIcm20948;
-            log_printf("ICM20948 init successful\n");
-            System_Op.init_flag.imu = true;
-
             /*  This is a method to calibrate. You have to determine the minimum and maximum
              *  raw acceleration values of the axes determined in the range +/- 2 g.
              *  You call the function as follows: setAccOffsets(xMin,xMax,yMin,yMax,zMin,zMax);
@@ -1046,8 +1084,8 @@ void setup()
             break;
         }
     }
-    Serial.println("[T-Impulse_Plus_" + (String)BOARD_VERSION "][" + (String)SOFTWARE_NAME +
-                   "]_firmware_" + (String)SOFTWARE_LASTEDITTIME);
+
+    log_printf("[T-Impulse_Plus_%s][%s]_firmware_%s\n", BOARD_VERSION, SOFTWARE_NAME, SOFTWARE_LASTEDITTIME);
 
     pinMode(TTP223_KEY, INPUT);
 
@@ -1093,31 +1131,10 @@ void setup()
 
     Wire.setPins(ICM20948_SDA, ICM20948_SCL);
     Wire.begin();
-    if (myIMU.init() == false)
-    {
-        if (!InitQmi8658Qmc6309())
-        {
-            log_printf("No supported IMU found\n");
-            System_Op.init_flag.imu = false;
-        }
-        else
-        {
-            System_Op.init_flag.imu = true;
-        }
-    }
-    else
-    {
-        myIMU.sleep(false);
-        if (myIMU.initMagnetometer() == false)
-        {
-            log_printf("ICM20948 M init fail\n");
-            System_Op.init_flag.imu = false;
-        }
 
-        Imu_Kind = ImuKind::kIcm20948;
-        log_printf("ICM20948 init successful\n");
-        System_Op.init_flag.imu = true;
-
+    System_Op.init_flag.imu = InitImuByI2cAddress();
+    if (System_Op.init_flag.imu && Imu_Kind == ImuKind::kIcm20948)
+    {
         /*  This is a method to calibrate. You have to determine the minimum and maximum
          *  raw acceleration values of the axes determined in the range +/- 2 g.
          *  You call the function as follows: setAccOffsets(xMin,xMax,yMin,yMax,zMin,zMax);
@@ -1196,6 +1213,7 @@ void setup()
          */
         myIMU.setMagOpMode(AK09916_CONT_MODE_20HZ);
     }
+
     if (Imu_Kind == ImuKind::kIcm20948)
     {
         myIMU.sleep(true);
@@ -1241,6 +1259,7 @@ void setup()
             log_printf("sx1262 failed to start receive\n");
         }
     }
+
     radio.sleep();
     Custom_SPI_3.end();
     pinMode(SX1262_MISO, INPUT);
