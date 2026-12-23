@@ -2,7 +2,7 @@
  * @Description: T-Impulse Plus 工厂测试
  * @Author: LILYGO_L
  * @Date: 2024-12-06 14:37:43
- * @LastEditTime: 2026-11-12 10:39:07
+ * @LastEditTime: 2026-12-23 10:33:00
  * @License: GPL 3.0
  */
 
@@ -29,7 +29,7 @@
 #undef make_unique
 
 #define SOFTWARE_NAME "original_test"
-#define SOFTWARE_LASTEDITTIME "202611121039"
+#define SOFTWARE_LASTEDITTIME "202612231033"
 #define BOARD_VERSION "v1.0"
 
 #define MAX_UART_RX_BUFFER_SIZE 1024
@@ -415,6 +415,326 @@ auto sgm41562_i2c_bus = std::make_shared<cpp_bus_driver::HardwareI2c2>(
 auto sgm41562 = std::make_unique<cpp_bus_driver::Sgm41562xx>(
     sgm41562_i2c_bus, SGM41562_ADDRESS);
 
+namespace {
+constexpr uint8_t kSgmRegPowerOnCfg = 0x01;
+constexpr uint8_t kSgmRegChargeCurrent = 0x02;
+constexpr uint8_t kSgmRegChargeVoltage = 0x04;
+constexpr uint8_t kSgmRegTimerWatchdog = 0x05;
+constexpr uint8_t kSgmRegMiscControl = 0x06;
+constexpr uint8_t kSgmRegSystemVoltage = 0x07;
+constexpr uint8_t kSgmRegSystemStatus = 0x08;
+constexpr uint8_t kSgmRegFaultShipping = 0x09;
+constexpr uint8_t kSgmRegDeviceId = 0x0B;
+
+constexpr uint8_t kSgmWatchdogMask = 0x60;
+constexpr uint8_t kSgmShippingEnableMask = 0x20;
+constexpr uint8_t kSgmShippingDelayMask = 0xC0;
+constexpr uint8_t kSgmPgStatMask = 0x02;
+} // namespace
+
+static char Last_I2c1_Scan_Summary[24] = "none";
+
+static void EnsureSgm41562I2cBus()
+{
+    Wire.setPins(SGM41562_SDA, SGM41562_SCL);
+    Wire.begin();
+    Wire.setClock(100000);
+}
+
+static void ScanI2c1Bus(const char *stage)
+{
+    Wire.end();
+    pinMode(SGM41562_SDA, INPUT);
+    pinMode(SGM41562_SCL, INPUT);
+    delayMicroseconds(20);
+    const int idle_sda = digitalRead(SGM41562_SDA);
+    const int idle_scl = digitalRead(SGM41562_SCL);
+
+    EnsureSgm41562I2cBus();
+
+    char found_list[128] = {0};
+    size_t found_len = 0;
+    size_t summary_len = 0;
+    uint16_t found_count = 0;
+    uint16_t err2 = 0;
+    uint16_t err4 = 0;
+    uint16_t err5 = 0;
+    uint16_t other_err = 0;
+    bool aborted = false;
+
+    Last_I2c1_Scan_Summary[0] = '\0';
+
+    for (uint8_t addr = 0x01; addr <= 0x7F; ++addr)
+    {
+        Wire.beginTransmission(addr);
+        const uint8_t err = Wire.endTransmission();
+        if (err == 0)
+        {
+            ++found_count;
+            if (found_len < sizeof(found_list) - 6)
+            {
+                const int n = snprintf(found_list + found_len,
+                                       sizeof(found_list) - found_len,
+                                       "%s0x%02X",
+                                       found_count > 1 ? " " : "",
+                                       addr);
+                if (n > 0)
+                {
+                    found_len += static_cast<size_t>(n);
+                }
+            }
+            if (found_count <= 3 && summary_len < sizeof(Last_I2c1_Scan_Summary) - 4)
+            {
+                const int n = snprintf(Last_I2c1_Scan_Summary + summary_len,
+                                       sizeof(Last_I2c1_Scan_Summary) - summary_len,
+                                       "%s%02X",
+                                       found_count > 1 ? " " : "",
+                                       addr);
+                if (n > 0)
+                {
+                    summary_len += static_cast<size_t>(n);
+                }
+            }
+        }
+        else if (err == 2)
+        {
+            ++err2;
+        }
+        else if (err == 4)
+        {
+            ++err4;
+        }
+        else if (err == 5)
+        {
+            ++err5;
+            EnsureSgm41562I2cBus();
+            if (err5 >= 2)
+            {
+                aborted = true;
+                break;
+            }
+        }
+        else
+        {
+            ++other_err;
+        }
+    }
+
+    if (found_count == 0)
+    {
+        snprintf(Last_I2c1_Scan_Summary,
+                 sizeof(Last_I2c1_Scan_Summary),
+                 aborted ? "timeout" : "none");
+    }
+
+    log_printf("[I2C1][%s] idle_no_pu(SDA=%d,SCL=%d) found=%u: %s (err2=%u err4=%u err5=%u other=%u%s)\n",
+               stage,
+               idle_sda,
+               idle_scl,
+               static_cast<unsigned int>(found_count),
+               found_count > 0 ? found_list : "none",
+               static_cast<unsigned int>(err2),
+               static_cast<unsigned int>(err4),
+               static_cast<unsigned int>(err5),
+               static_cast<unsigned int>(other_err),
+               aborted ? " ABORTED_TIMEOUT" : "");
+}
+
+static bool Sgm41562RawProbe(uint8_t &tx_status)
+{
+    Wire.beginTransmission(SGM41562_ADDRESS);
+    tx_status = Wire.endTransmission();
+    return tx_status == 0;
+}
+
+static bool Sgm41562RawReadReg(uint8_t reg, uint8_t &value)
+{
+    Wire.beginTransmission(SGM41562_ADDRESS);
+    if (Wire.write(reg) != 1)
+    {
+        return false;
+    }
+    const uint8_t tx_status = Wire.endTransmission();
+    if (tx_status != 0)
+    {
+        log_printf("[SGM41562] raw read reg 0x%02X tx_err=%u\n", reg, tx_status);
+        return false;
+    }
+    if (Wire.requestFrom(static_cast<uint8_t>(SGM41562_ADDRESS), static_cast<size_t>(1)) != 1)
+    {
+        log_printf("[SGM41562] raw read reg 0x%02X requestFrom failed\n", reg);
+        return false;
+    }
+    value = static_cast<uint8_t>(Wire.read());
+    return true;
+}
+
+static bool Sgm41562RawWriteReg(uint8_t reg, uint8_t value)
+{
+    Wire.beginTransmission(SGM41562_ADDRESS);
+    if (Wire.write(reg) != 1 || Wire.write(value) != 1)
+    {
+        return false;
+    }
+    const uint8_t tx_status = Wire.endTransmission();
+    if (tx_status != 0)
+    {
+        log_printf("[SGM41562] raw write reg 0x%02X=0x%02X tx_err=%u\n", reg, value, tx_status);
+        return false;
+    }
+    return true;
+}
+
+static bool Sgm41562RawUpdateBits(uint8_t reg, uint8_t mask, uint8_t target)
+{
+    uint8_t current = 0;
+    if (!Sgm41562RawReadReg(reg, current))
+    {
+        return false;
+    }
+    const uint8_t next = static_cast<uint8_t>((current & ~mask) | (target & mask));
+    return Sgm41562RawWriteReg(reg, next);
+}
+
+static void LogSgm41562Diagnostics(const char *stage)
+{
+    EnsureSgm41562I2cBus();
+    uint8_t tx_status = 0xFF;
+    const bool ack = Sgm41562RawProbe(tx_status);
+    log_printf("[SGM41562][%s] chip_type=%s i2c_probe=%d (tx_err=%u, addr=0x%02X, SDA=%d, SCL=%d)\n",
+               stage,
+               cpp_bus_driver::Sgm41562xx::ChipTypeToString(sgm41562->GetChipType()),
+               static_cast<int>(ack),
+               tx_status,
+               SGM41562_ADDRESS,
+               SGM41562_SDA,
+               SGM41562_SCL);
+    if (!ack)
+    {
+        ScanI2c1Bus(stage);
+        return;
+    }
+
+    uint8_t reg01 = 0, reg02 = 0, reg04 = 0, reg05 = 0;
+    uint8_t reg06 = 0, reg07 = 0, reg08 = 0, reg09 = 0, reg0b = 0;
+    const bool ok01 = Sgm41562RawReadReg(kSgmRegPowerOnCfg, reg01);
+    const bool ok02 = Sgm41562RawReadReg(kSgmRegChargeCurrent, reg02);
+    const bool ok04 = Sgm41562RawReadReg(kSgmRegChargeVoltage, reg04);
+    const bool ok05 = Sgm41562RawReadReg(kSgmRegTimerWatchdog, reg05);
+    const bool ok06 = Sgm41562RawReadReg(kSgmRegMiscControl, reg06);
+    const bool ok07 = Sgm41562RawReadReg(kSgmRegSystemVoltage, reg07);
+    const bool ok08 = Sgm41562RawReadReg(kSgmRegSystemStatus, reg08);
+    const bool ok09 = Sgm41562RawReadReg(kSgmRegFaultShipping, reg09);
+    const bool ok0b = Sgm41562RawReadReg(kSgmRegDeviceId, reg0b);
+
+    log_printf("[SGM41562][%s] REG0B(ID)=%02X(%d) REG01=%02X(%d) REG02=%02X(%d) REG04=%02X(%d) REG05=%02X(%d)\n",
+               stage, reg0b, ok0b, reg01, ok01, reg02, ok02, reg04, ok04, reg05, ok05);
+    log_printf("[SGM41562][%s] REG06=%02X(%d,FET_DIS=%d) REG07=%02X(%d) REG08=%02X(%d,PG_STAT=%d) REG09=%02X(%d)\n",
+               stage,
+               reg06, ok06, (reg06 & kSgmShippingEnableMask) != 0,
+               reg07, ok07,
+               reg08, ok08, (reg08 & kSgmPgStatMask) != 0,
+               reg09, ok09);
+}
+
+static bool InitSgm41562(const char *stage)
+{
+    for (int attempt = 1; attempt <= 2; ++attempt)
+    {
+        EnsureSgm41562I2cBus();
+        if (sgm41562->Init())
+        {
+            log_printf("Sgm41562 init successful [%s, attempt=%d, type=%s]\n",
+                       stage,
+                       attempt,
+                       cpp_bus_driver::Sgm41562xx::ChipTypeToString(sgm41562->GetChipType()));
+
+            if (!sgm41562->SetShippingModeDelay(
+                    cpp_bus_driver::Sgm41562xx::ShippingModeDelay::k1Second))
+            {
+                log_printf("Sgm41562 set shipping mode delay fail [%s]\n", stage);
+            }
+            return true;
+        }
+
+        log_printf("Sgm41562 init fail [%s, attempt=%d]\n", stage, attempt);
+        LogSgm41562Diagnostics(stage);
+        if (attempt == 1)
+        {
+            delay(50);
+        }
+    }
+    return false;
+}
+
+static bool TryEnterShippingMode(bool &usb_vin_present, bool &i2c_ok)
+{
+    usb_vin_present = false;
+    i2c_ok = false;
+
+    EnsureSgm41562I2cBus();
+
+    if (sgm41562->GetChipType() == cpp_bus_driver::Sgm41562xx::ChipType::kUnknown)
+    {
+        log_printf("[SGM41562] not initialized before shipping mode, retrying init\n");
+        InitSgm41562("power_off_retry");
+    }
+
+    if (sgm41562->GetChipType() != cpp_bus_driver::Sgm41562xx::ChipType::kUnknown)
+    {
+        sgm41562->SetShippingModeDelay(
+            cpp_bus_driver::Sgm41562xx::ShippingModeDelay::k1Second);
+        if (sgm41562->SetShippingModeEnable(true))
+        {
+            i2c_ok = true;
+            log_printf("[SGM41562] driver SetShippingModeEnable(true) ok\n");
+        }
+        else
+        {
+            log_printf("[SGM41562] driver SetShippingModeEnable(true) failed, trying raw fallback\n");
+        }
+    }
+
+    if (!i2c_ok)
+    {
+        EnsureSgm41562I2cBus();
+        uint8_t tx_status = 0xFF;
+        if (!Sgm41562RawProbe(tx_status))
+        {
+            log_printf("[SGM41562] raw fallback probe failed (tx_err=%u)\n", tx_status);
+            ScanI2c1Bus("power_off_fail");
+            return false;
+        }
+
+        const bool wd_ok = Sgm41562RawUpdateBits(kSgmRegTimerWatchdog, kSgmWatchdogMask, 0x00);
+        const bool dgl_ok = Sgm41562RawUpdateBits(kSgmRegFaultShipping, kSgmShippingDelayMask, 0x00);
+        const bool fet_ok = Sgm41562RawUpdateBits(kSgmRegMiscControl, kSgmShippingEnableMask, kSgmShippingEnableMask);
+        i2c_ok = dgl_ok && fet_ok;
+        log_printf("[SGM41562] raw fallback write: wd=%d dgl=%d fet=%d\n",
+                   static_cast<int>(wd_ok), static_cast<int>(dgl_ok), static_cast<int>(fet_ok));
+    }
+
+    if (i2c_ok)
+    {
+        uint8_t reg06 = 0, reg08 = 0;
+        const bool ok06 = Sgm41562RawReadReg(kSgmRegMiscControl, reg06);
+        const bool ok08 = Sgm41562RawReadReg(kSgmRegSystemStatus, reg08);
+        if (ok08)
+        {
+            usb_vin_present = (reg08 & kSgmPgStatMask) != 0;
+        }
+        log_printf("[SGM41562] post-cmd REG06=%02X(%d,FET_DIS=%d) REG08=%02X(%d,PG_STAT=%d)\n",
+                   reg06, ok06, (reg06 & kSgmShippingEnableMask) != 0,
+                   reg08, ok08, static_cast<int>(usb_vin_present));
+        if (usb_vin_present)
+        {
+            log_printf("[SGM41562] USB/VIN present (PG_STAT=1): shipping mode disconnects battery only and exits within 64ms while VIN is plugged in\n");
+        }
+    }
+
+    return i2c_ok;
+}
+
 void log_printf(const char *fmt, ...)
 {
     va_list args;
@@ -733,14 +1053,7 @@ void Window_Init(System_Window Window)
         break;
 
     case System_Window::BATTERY_TEST:
-        if (sgm41562->Init() == false)
-        {
-            log_printf("Sgm41562 init fail\n");
-        }
-        else
-        {
-            log_printf("Sgm41562 init successful\n");
-        }
+        InitSgm41562("battery_window");
 
         // Measure battery
         pinMode(BATTERY_ADC_DATA, INPUT);
@@ -937,6 +1250,7 @@ void Window_End(System_Window Window)
         {
             SleepQmi8658Qmc6309();
         }
+        Wire.end();
         pinMode(ICM20948_SDA, INPUT);
         pinMode(ICM20948_SCL, INPUT);
         CycleTime = 0;
@@ -1001,16 +1315,9 @@ void System_Sleep(bool mode)
         digitalWrite(RT9080_EN, HIGH);
         delay(100);
 
-        if (sgm41562->Init() == false)
-        {
-            log_printf("Sgm41562 init fail\n");
-        }
-        else
-        {
-            log_printf("Sgm41562 init successful\n");
-        }
-
         Serial.begin(115200);
+
+        InitSgm41562("wake");
 
         Bluefruit.Advertising.start(0); // 0 = Don't stop advertising after n seconds
 
@@ -1106,20 +1413,9 @@ void setup()
         log_printf("BLE_Uart_Initialization fail\n");
     }
 
-    if (sgm41562->Init() == false)
-    {
-        log_printf("Sgm41562 init fail\n");
-    }
-    else
-    {
-        log_printf("Sgm41562 init successful\n");
-
-        if (!sgm41562->SetShippingModeDelay(
-                cpp_bus_driver::Sgm41562xx::ShippingModeDelay::k1Second))
-        {
-            log_printf("Sgm41562 set shipping mode delay fail\n");
-        }
-    }
+    InitSgm41562("setup");
+    LogSgm41562Diagnostics("setup_after_init");
+    ScanI2c1Bus("setup");
 
     System_Op.init_flag.flash = Flash_Identify_By_JEDEC("setup");
     pinMode(ZD25WQ32C_SCLK, INPUT);
@@ -1222,6 +1518,7 @@ void setup()
     {
         SleepQmi8658Qmc6309();
     }
+    Wire.end();
     pinMode(ICM20948_SDA, INPUT);
     pinMode(ICM20948_SCL, INPUT);
 
@@ -1329,23 +1626,43 @@ void loop()
             if (Current_Window == System_Window::HOME)
             {
                 display.clearDisplay();
-                display.setCursor(0, 10);
-                // display.printf("deep sleep");
+                display.setCursor(0, 0);
                 display.printf("power off");
                 display.display();
 
-                // log_printf("deep sleep\n");
                 log_printf("power off\n");
+                LogSgm41562Diagnostics("before_power_off");
 
                 delay(1000);
 
-                sgm41562->SetShippingModeEnable(true);
+                bool usb_vin_present = false;
+                bool i2c_ok = false;
+                TryEnterShippingMode(usb_vin_present, i2c_ok);
 
                 while (1)
                 {
-                    log_printf("power off\n");
+                    display.clearDisplay();
+                    display.setCursor(0, 0);
+                    display.printf("power off");
+                    if (!i2c_ok)
+                    {
+                        display.setCursor(0, 10);
+                        display.printf("pmu i2c N");
+                        display.setCursor(0, 20);
+                        display.printf("i2c:%s", Last_I2c1_Scan_Summary);
+                    }
+                    else if (usb_vin_present)
+                    {
+                        display.setCursor(0, 15);
+                        display.printf("unplug usb");
+                    }
+                    display.display();
+
+                    log_printf("power off (i2c_ok=%d usb_vin=%d)\n",
+                               static_cast<int>(i2c_ok),
+                               static_cast<int>(usb_vin_present));
                     delay(2000);
-                    sgm41562->SetShippingModeEnable(true);
+                    TryEnterShippingMode(usb_vin_present, i2c_ok);
                 }
 
                 // System_Sleep(true);
