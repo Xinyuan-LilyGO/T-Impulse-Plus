@@ -2,7 +2,7 @@
  * @Description: T-Impulse Plus 工厂测试
  * @Author: LILYGO_L
  * @Date: 2024-12-06 14:37:43
- * @LastEditTime: 2026-12-23 10:33:00
+ * @LastEditTime: 2026-12-23 17:58:00
  * @License: GPL 3.0
  */
 
@@ -29,7 +29,7 @@
 #undef make_unique
 
 #define SOFTWARE_NAME "original_test"
-#define SOFTWARE_LASTEDITTIME "202612231033"
+#define SOFTWARE_LASTEDITTIME "202612231758"
 #define BOARD_VERSION "v1.0"
 
 #define MAX_UART_RX_BUFFER_SIZE 1024
@@ -267,98 +267,242 @@ ImuKind Imu_Kind = ImuKind::kNone;
 void log_printf(const char *fmt, ...);
 
 // 只发送 I2C 地址并检查应答，不写入寄存器，也不使用驱动初始化来判断模块型号。
-static bool ProbeImuI2cAddress(uint8_t address)
+static uint8_t ProbeImuI2cStatus(uint8_t address)
 {
     Wire.beginTransmission(address);
-    const uint8_t status = Wire.endTransmission();
+    return Wire.endTransmission();
+}
 
-    return status == 0;
+static bool ReadImuReg8(uint8_t address, uint8_t reg, bool stop_before_read,
+                        uint8_t &value, uint8_t &tx_err, uint8_t &rx_count)
+{
+    value = 0xFF;
+    Wire.beginTransmission(address);
+    Wire.write(reg);
+    tx_err = Wire.endTransmission(stop_before_read);
+    if (tx_err != 0)
+    {
+        rx_count = 0;
+        return false;
+    }
+    rx_count = Wire.requestFrom(address, static_cast<uint8_t>(1));
+    if (rx_count != 1 || Wire.available() < 1)
+    {
+        return false;
+    }
+    value = static_cast<uint8_t>(Wire.read());
+    return true;
+}
+
+static bool WriteImuReg8(uint8_t address, uint8_t reg, uint8_t value, uint8_t &tx_err)
+{
+    Wire.beginTransmission(address);
+    Wire.write(reg);
+    Wire.write(value);
+    tx_err = Wire.endTransmission();
+    return tx_err == 0;
+}
+
+static void LogQmi8658Diagnostics(const char *stage)
+{
+    const uint8_t probe_err = ProbeImuI2cStatus(QMI8658_ADDRESS);
+    uint8_t whoami = 0xFF, whoami_tx = 0xFF, whoami_rx = 0;
+    uint8_t rev = 0xFF, rev_tx = 0xFF, rev_rx = 0;
+    uint8_t rst = 0xFF, rst_tx = 0xFF, rst_rx = 0;
+    const bool ok_whoami = ReadImuReg8(QMI8658_ADDRESS, 0x00, true, whoami, whoami_tx, whoami_rx);
+    const bool ok_rev = ReadImuReg8(QMI8658_ADDRESS, 0x01, true, rev, rev_tx, rev_rx);
+    const bool ok_rst = ReadImuReg8(QMI8658_ADDRESS, 0x2F, true, rst, rst_tx, rst_rx);
+    log_printf("[QMI8658][%s] probe_err=%u WHOAMI=%02X(ok=%d,tx=%u,rx=%u) REV=%02X(ok=%d,tx=%u,rx=%u) RST_RES=%02X(ok=%d,tx=%u,rx=%u)\n",
+               stage, probe_err,
+               whoami, static_cast<int>(ok_whoami), whoami_tx, whoami_rx,
+               rev, static_cast<int>(ok_rev), rev_tx, rev_rx,
+               rst, static_cast<int>(ok_rst), rst_tx, rst_rx);
+}
+
+static void LogQmc6309Diagnostics(const char *stage)
+{
+    const uint8_t probe_err = ProbeImuI2cStatus(QMC6309_ADDRESS);
+    uint8_t id_stop = 0xFF, id_stop_tx = 0xFF, id_stop_rx = 0;
+    uint8_t id_rs = 0xFF, id_rs_tx = 0xFF, id_rs_rx = 0;
+    uint8_t stat = 0xFF, stat_tx = 0xFF, stat_rx = 0;
+    uint8_t cmd1 = 0xFF, cmd1_tx = 0xFF, cmd1_rx = 0;
+    uint8_t cmd2 = 0xFF, cmd2_tx = 0xFF, cmd2_rx = 0;
+
+    const bool ok_id_stop = ReadImuReg8(QMC6309_ADDRESS, 0x00, true, id_stop, id_stop_tx, id_stop_rx);
+    const bool ok_id_rs = ReadImuReg8(QMC6309_ADDRESS, 0x00, false, id_rs, id_rs_tx, id_rs_rx);
+    const bool ok_stat = ReadImuReg8(QMC6309_ADDRESS, 0x09, true, stat, stat_tx, stat_rx);
+    const bool ok_cmd1 = ReadImuReg8(QMC6309_ADDRESS, 0x0A, true, cmd1, cmd1_tx, cmd1_rx);
+    const bool ok_cmd2 = ReadImuReg8(QMC6309_ADDRESS, 0x0B, true, cmd2, cmd2_tx, cmd2_rx);
+
+    log_printf("[QMC6309][%s] probe_err=%u ID(stop1)=%02X(ok=%d,tx=%u,rx=%u) ID(stop0)=%02X(ok=%d,tx=%u,rx=%u)\n",
+               stage, probe_err,
+               id_stop, static_cast<int>(ok_id_stop), id_stop_tx, id_stop_rx,
+               id_rs, static_cast<int>(ok_id_rs), id_rs_tx, id_rs_rx);
+    log_printf("[QMC6309][%s] REG09(STAT)=%02X(ok=%d,tx=%u,rx=%u,NVM_LOAD=%d,NVM_RDY=%d,DRDY=%d) REG0A=%02X(ok=%d) REG0B=%02X(ok=%d) drv_uid=0x%02X\n",
+               stage,
+               stat, static_cast<int>(ok_stat), stat_tx, stat_rx,
+               ok_stat ? ((stat >> 4) & 0x01) : -1,
+               ok_stat ? ((stat >> 3) & 0x01) : -1,
+               ok_stat ? (stat & 0x01) : -1,
+               cmd1, static_cast<int>(ok_cmd1),
+               cmd2, static_cast<int>(ok_cmd2),
+               qmc6309.getChipID());
+}
+
+static bool SoftResetQmc6309Raw(const char *stage)
+{
+    uint8_t set_err = 0xFF;
+    uint8_t clr_err = 0xFF;
+    const bool set_ok = WriteImuReg8(QMC6309_ADDRESS, 0x0B, 0x80, set_err);
+    delay(15);
+    const bool clr_ok = WriteImuReg8(QMC6309_ADDRESS, 0x0B, 0x00, clr_err);
+    delay(20);
+
+    bool nvm_ok = false;
+    uint8_t last_stat = 0xFF;
+    uint8_t stat_tx = 0xFF, stat_rx = 0;
+    for (uint8_t i = 0; i < 15; ++i)
+    {
+        if (ReadImuReg8(QMC6309_ADDRESS, 0x09, true, last_stat, stat_tx, stat_rx) &&
+            (last_stat & 0x18) == 0x18)
+        {
+            nvm_ok = true;
+            break;
+        }
+        delay(2);
+    }
+    log_printf("[QMC6309][%s] raw_soft_reset set_ok=%d(err=%u) clr_ok=%d(err=%u) nvm_ok=%d last_stat=0x%02X\n",
+               stage,
+               static_cast<int>(set_ok), set_err,
+               static_cast<int>(clr_ok), clr_err,
+               static_cast<int>(nvm_ok), last_stat);
+    return set_ok && clr_ok;
 }
 
 // 仅搜索本板两种 IMU 模块使用的地址，避免对其他 I2C 器件进行无关探测。
 // 优先检测 QMI8658 + QMC6309；两个地址均应答才选择新模块。
 // 地址应答只用于选择驱动，后续仍需由对应驱动完成芯片校验和配置。
-static ImuKind DetectImuByI2cAddress()
+static ImuKind DetectImuByI2cAddress(const char *stage)
 {
-    const bool qmi_found = ProbeImuI2cAddress(QMI8658_ADDRESS);
-    const bool qmc_found = ProbeImuI2cAddress(QMC6309_ADDRESS);
-    if (qmi_found && qmc_found)
+    const uint8_t qmi_err = ProbeImuI2cStatus(QMI8658_ADDRESS);
+    const uint8_t qmc_err = ProbeImuI2cStatus(QMC6309_ADDRESS);
+    const uint8_t icm_err = ProbeImuI2cStatus(ICM20948_ADDRESS);
+    log_printf("[IMU][%s] probe 0x6A(QMI)=%u 0x7C(QMC)=%u 0x68(ICM)=%u\n",
+               stage, qmi_err, qmc_err, icm_err);
+    if (qmi_err == 0 && qmc_err == 0)
     {
         return ImuKind::kQmi8658Qmc6309;
     }
-    if (ProbeImuI2cAddress(ICM20948_ADDRESS))
+    if (icm_err == 0)
     {
         return ImuKind::kIcm20948;
     }
     return ImuKind::kNone;
 }
 
-bool InitQmi8658Qmc6309()
+bool InitQmi8658Qmc6309(const char *stage)
 {
-    if (!qmi8658.begin(Wire, QMI8658_ADDRESS, QMI8658_SDA, QMI8658_SCL))
+    bool qmi_ok = qmi8658.begin(Wire, QMI8658_ADDRESS, QMI8658_SDA, QMI8658_SCL);
+    if (!qmi_ok)
     {
-        log_printf("QMI8658 init fail\n");
+        log_printf("QMI8658 init fail [%s, attempt=1]\n", stage);
+        LogQmi8658Diagnostics(stage);
+        delay(20);
+        Wire.setPins(QMI8658_SDA, QMI8658_SCL);
+        Wire.begin();
+        qmi_ok = qmi8658.begin(Wire, QMI8658_ADDRESS, QMI8658_SDA, QMI8658_SCL);
+    }
+    if (!qmi_ok)
+    {
+        log_printf("QMI8658 init fail [%s, attempt=2]\n", stage);
+        LogQmi8658Diagnostics(stage);
         return false;
     }
-    if (!qmc6309.begin(Wire, QMC6309_ADDRESS, QMC6309_SDA, QMC6309_SCL))
+
+    bool qmc_ok = qmc6309.begin(Wire, QMC6309_ADDRESS, QMC6309_SDA, QMC6309_SCL);
+    if (!qmc_ok)
     {
-        log_printf("QMC6309 init fail at address: 0x%02X\n", QMC6309_ADDRESS);
+        log_printf("QMC6309 init fail at address: 0x%02X [%s, attempt=1]\n",
+                   QMC6309_ADDRESS, stage);
+        LogQmc6309Diagnostics(stage);
+        SoftResetQmc6309Raw(stage);
+        Wire.setPins(QMC6309_SDA, QMC6309_SCL);
+        Wire.begin();
+        qmc_ok = qmc6309.begin(Wire, QMC6309_ADDRESS, QMC6309_SDA, QMC6309_SCL);
+    }
+    if (!qmc_ok)
+    {
+        log_printf("QMC6309 init fail at address: 0x%02X [%s, attempt=2]\n",
+                   QMC6309_ADDRESS, stage);
+        LogQmc6309Diagnostics(stage);
         return false;
     }
-    if (!qmi8658.configAccelerometer(SensorQMI8658::ACC_RANGE_2G,
-                                     SensorQMI8658::ACC_ODR_125Hz,
-                                     SensorQMI8658::LPF_MODE_3) ||
-        !qmi8658.configGyroscope(SensorQMI8658::GYR_RANGE_256DPS,
-                                SensorQMI8658::GYR_ODR_112_1Hz,
-                                SensorQMI8658::LPF_MODE_3) ||
-        !qmi8658.disableSyncSampleMode() ||
-        !qmc6309.setOperationMode(OperationMode::CONTINUOUS_MEASUREMENT) ||
-        !qmc6309.setFullScaleRange(MagFullScaleRange::FS_32G) ||
-        !qmc6309.setOversamplingRate(MagOverSampleRatio::OSR_8) ||
-        !qmc6309.setLowPassFilter(MagLowPassFilter::LPF_8) ||
-        !qmc6309.setSetResetMode(SensorQMC6309::MagSetResetMode::SET_AND_RESET_ON))
+
+    const bool qmi_acc_cfg = qmi8658.configAccelerometer(SensorQMI8658::ACC_RANGE_2G,
+                                                         SensorQMI8658::ACC_ODR_125Hz,
+                                                         SensorQMI8658::LPF_MODE_3);
+    const bool qmi_gyr_cfg = qmi8658.configGyroscope(SensorQMI8658::GYR_RANGE_256DPS,
+                                                     SensorQMI8658::GYR_ODR_112_1Hz,
+                                                     SensorQMI8658::LPF_MODE_3);
+    const bool qmi_sync_cfg = qmi8658.disableSyncSampleMode();
+    const bool qmc_mode_cfg = qmc6309.setOperationMode(OperationMode::CONTINUOUS_MEASUREMENT);
+    const bool qmc_fs_cfg = qmc6309.setFullScaleRange(MagFullScaleRange::FS_32G);
+    const bool qmc_osr_cfg = qmc6309.setOversamplingRate(MagOverSampleRatio::OSR_8);
+    const bool qmc_lpf_cfg = qmc6309.setLowPassFilter(MagLowPassFilter::LPF_8);
+    const bool qmc_sr_cfg = qmc6309.setSetResetMode(SensorQMC6309::MagSetResetMode::SET_AND_RESET_ON);
+    if (!qmi_acc_cfg || !qmi_gyr_cfg || !qmi_sync_cfg ||
+        !qmc_mode_cfg || !qmc_fs_cfg || !qmc_osr_cfg || !qmc_lpf_cfg || !qmc_sr_cfg)
     {
-        log_printf("QMI8658/QMC6309 configuration fail\n");
+        log_printf("QMI8658/QMC6309 configuration fail [%s] (acc=%d gyr=%d sync=%d mode=%d fs=%d osr=%d lpf=%d sr=%d)\n",
+                   stage,
+                   static_cast<int>(qmi_acc_cfg), static_cast<int>(qmi_gyr_cfg),
+                   static_cast<int>(qmi_sync_cfg), static_cast<int>(qmc_mode_cfg),
+                   static_cast<int>(qmc_fs_cfg), static_cast<int>(qmc_osr_cfg),
+                   static_cast<int>(qmc_lpf_cfg), static_cast<int>(qmc_sr_cfg));
+        LogQmc6309Diagnostics(stage);
         return false;
     }
     if (!qmi8658.enableAccelerometer() || !qmi8658.enableGyroscope())
     {
-        log_printf("QMI8658 enable fail\n");
+        log_printf("QMI8658 enable fail [%s]\n", stage);
         return false;
     }
     Imu_Kind = ImuKind::kQmi8658Qmc6309;
-    log_printf("QMI8658 + QMC6309 init successful\n");
+    log_printf("QMI8658 + QMC6309 init successful [%s] (QMI whoAmI=0x%02X, QMC id=0x%02X)\n",
+               stage, qmi8658.whoAmI(), qmc6309.getChipID());
+    LogQmc6309Diagnostics(stage);
     return true;
 }
 
 // 启动与进入 IMU 页面共用同一识别流程，重新检测前清除上一次的模块状态。
-static bool InitImuByI2cAddress()
+static bool InitImuByI2cAddress(const char *stage)
 {
     Imu_Kind = ImuKind::kNone;
-    const ImuKind detected = DetectImuByI2cAddress();
+    const ImuKind detected = DetectImuByI2cAddress(stage);
     if (detected == ImuKind::kQmi8658Qmc6309)
     {
-        return InitQmi8658Qmc6309();
+        return InitQmi8658Qmc6309(stage);
     }
     if (detected == ImuKind::kIcm20948)
     {
         // 只在地址应答后初始化 ICM20948，不再将初始化失败作为新模块的判断条件。
         if (!myIMU.init())
         {
-            log_printf("ICM20948 init fail\n");
+            log_printf("ICM20948 init fail [%s]\n", stage);
             return false;
         }
         myIMU.sleep(false);
         if (!myIMU.initMagnetometer())
         {
-            log_printf("ICM20948 M init fail\n");
+            log_printf("ICM20948 M init fail [%s]\n", stage);
             myIMU.sleep(true);
             return false;
         }
         Imu_Kind = ImuKind::kIcm20948;
-        log_printf("ICM20948 init successful\n");
+        log_printf("ICM20948 init successful [%s]\n", stage);
         return true;
     }
+    log_printf("[IMU][%s] no supported IMU responded on I2C\n", stage);
     return false;
 }
 
@@ -1073,7 +1217,7 @@ void Window_Init(System_Window Window)
         Wire.setPins(ICM20948_SDA, ICM20948_SCL);
         Wire.begin();
 
-        System_Op.init_flag.imu = InitImuByI2cAddress();
+        System_Op.init_flag.imu = InitImuByI2cAddress("imu_window");
         if (System_Op.init_flag.imu && Imu_Kind == ImuKind::kIcm20948)
         {
             /*  This is a method to calibrate. You have to determine the minimum and maximum
@@ -1310,10 +1454,6 @@ void System_Sleep(bool mode)
         pinMode(RT9080_EN, OUTPUT);
         digitalWrite(RT9080_EN, HIGH);
         delay(100);
-        digitalWrite(RT9080_EN, LOW);
-        delay(100);
-        digitalWrite(RT9080_EN, HIGH);
-        delay(100);
 
         Serial.begin(115200);
 
@@ -1348,10 +1488,6 @@ void setup()
 
     // 3.3V Power ON
     pinMode(RT9080_EN, OUTPUT);
-    digitalWrite(RT9080_EN, HIGH);
-    delay(100);
-    digitalWrite(RT9080_EN, LOW);
-    delay(100);
     digitalWrite(RT9080_EN, HIGH);
     delay(100);
 
@@ -1428,7 +1564,7 @@ void setup()
     Wire.setPins(ICM20948_SDA, ICM20948_SCL);
     Wire.begin();
 
-    System_Op.init_flag.imu = InitImuByI2cAddress();
+    System_Op.init_flag.imu = InitImuByI2cAddress("setup");
     if (System_Op.init_flag.imu && Imu_Kind == ImuKind::kIcm20948)
     {
         /*  This is a method to calibrate. You have to determine the minimum and maximum
